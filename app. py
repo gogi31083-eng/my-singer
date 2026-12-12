@@ -1,4 +1,3 @@
-
 import os
 import uuid
 import httpx
@@ -12,9 +11,7 @@ from pydantic import BaseModel
 load_dotenv()
 
 APP_TOKEN = os.getenv("APP_TOKEN", "")
-SUPABASE_URL = os.getenv("SUPABASE_URL", "").rstrip("/")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "")
-FAL_MODEL = os.getenv("FAL_MODEL", "fal-ai/ace-step")
+ACE_MUSIC_API_KEY = os.getenv("ACE_MUSIC_API_KEY", "")
 PORT = int(os.getenv("PORT", "8000"))
 
 AUDIO_DIR = Path("audio")
@@ -55,17 +52,10 @@ ensure_icons()
 GENRES = [
     {"id": "", "name": "— выбери жанр —", "tags": ""},
     {"id": "pop", "name": "Поп", "tags": "russian pop, female vocal, catchy, emotional, modern, 100 bpm"},
-    {"id": "pop_male", "name": "Поп (муж.)", "tags": "russian pop, male vocal, catchy, modern, 100 bpm"},
     {"id": "rock", "name": "Рок", "tags": "russian rock, male vocal, electric guitar, drums, energetic, 130 bpm"},
     {"id": "rap", "name": "Рэп / Хип-хоп", "tags": "russian hip-hop, male rap vocal, trap beat, 808 bass, 90 bpm"},
     {"id": "ballad", "name": "Баллада", "tags": "russian ballad, female vocal, piano, strings, slow, emotional, 70 bpm"},
-    {"id": "chanson", "name": "Шансон", "tags": "russian chanson, male vocal, acoustic guitar, accordion, 95 bpm"},
-    {"id": "electronic", "name": "Электроника", "tags": "russian electronic pop, female vocal, synth, dance, 120 bpm"},
-    {"id": "folk", "name": "Фолк", "tags": "russian folk pop, female vocal, balalaika, warm, 105 bpm"},
     {"id": "metal", "name": "Металл", "tags": "russian metal, male vocal, distorted guitar, double bass drum, 160 bpm"},
-    {"id": "indie", "name": "Инди", "tags": "russian indie, male vocal, guitar, dreamy, 110 bpm"},
-    {"id": "jazz", "name": "Джаз", "tags": "russian jazz, female vocal, saxophone, piano, smooth, 90 bpm"},
-    {"id": "rnb", "name": "R&B", "tags": "russian rnb, female vocal, smooth, groove, 85 bpm"},
     {"id": "lofi", "name": "Лоу-фай", "tags": "russian lofi, female vocal, chill, soft, 75 bpm"}
 ]
 
@@ -81,39 +71,36 @@ def _auth(token: str | None) -> None:
     if APP_TOKEN and token != APP_TOKEN:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-def _find_audio_url(result) -> str | None:
-    if isinstance(result, dict):
-        a = result.get("audio")
-        if isinstance(a, dict) and a.get("url"):
-            return a["url"]
-        if isinstance(a, str) and a.startswith("http"):
-            return a
-        for v in result.values():
-            if isinstance(v, dict) and v.get("url"):
-                return v["url"]
-            if isinstance(v, str) and v.startswith("http"):
-                return v
-    return None
-
 async def _run_job(job_id, lyrics, tags, duration):
-    import fal_client
     JOBS[job_id] = {"status": "processing"}
     try:
-        result = await fal_client.subscribe_async(
-            FAL_MODEL,
-            arguments={"tags": tags, "lyrics": lyrics, "duration": duration},
-        )
-        remote = _find_audio_url(result)
-        if not remote:
-            raise RuntimeError(f"Модель не вернула аудио")
-        fname = f"{job_id}.mp3"
-        path = AUDIO_DIR / fname
-        async with httpx.AsyncClient(timeout=300) as c:
-            r = await c.get(remote)
-            r.raise_for_status()
-            path.write_bytes(r.content)
-        local_url = f"/audio/{fname}"
-        JOBS[job_id] = {"status": "done", "url": local_url}
+        async with httpx.AsyncClient(timeout=300) as client:
+            response = await client.post(
+                "https://api.acemusic.ai/v1/generate",
+                headers={"Authorization": f"Bearer {ACE_MUSIC_API_KEY}"},
+                json={
+                    "task_type": "text2music",
+                    "caption": tags,
+                    "lyrics": lyrics,
+                    "duration": duration,
+                    "language": "ru"
+                }
+            )
+            response.raise_for_status()
+            data = response.json()
+
+            if "audio_url" not in data:
+                raise RuntimeError("Модель не вернула аудио")
+
+            remote_url = data["audio_url"]
+            fname = f"{job_id}.mp3"
+            path = AUDIO_DIR / fname
+
+            audio_resp = await client.get(remote_url)
+            audio_resp.raise_for_status()
+            path.write_bytes(audio_resp.content)
+
+        JOBS[job_id] = {"status": "done", "url": f"/audio/{fname}"}
     except Exception as e:
         JOBS[job_id] = {"status": "error", "error": str(e)}
 
@@ -122,8 +109,8 @@ async def generate(req: GenReq, bg: BackgroundTasks, x_app_token: str | None = H
     _auth(x_app_token)
     if not req.lyrics.strip():
         raise HTTPException(400, "Пустой текст")
-    if not os.getenv("FAL_KEY"):
-        raise HTTPException(500, "FAL_KEY не задан")
+    if not ACE_MUSIC_API_KEY:
+        raise HTTPException(500, "ACE_MUSIC_API_KEY не задан")
     job_id = uuid.uuid4().hex
     JOBS[job_id] = {"status": "queued"}
     bg.add_task(_run_job, job_id, req.lyrics, req.tags, req.duration)
