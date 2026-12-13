@@ -1,0 +1,6 @@
+fastapi
+uvicorn
+fal-client
+httpx
+python-dotenv
+pillow
